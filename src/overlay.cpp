@@ -26,6 +26,7 @@ namespace burnout::overlay {
 namespace {
 
 std::atomic<bool> g_stop{false};
+std::atomic<bool> g_click_through{true};
 HWND g_overlay_hwnd = nullptr;
 ID3D11Device* g_device = nullptr;
 ID3D11DeviceContext* g_ctx = nullptr;
@@ -94,8 +95,11 @@ void cleanup_d3d() {
 }
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
+    if (!g_click_through.load(std::memory_order_relaxed) && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
     switch (msg) {
+        case WM_NCHITTEST:
+            if (g_click_through.load(std::memory_order_relaxed)) return HTTRANSPARENT;
+            break;
         case WM_SIZE:
             if (g_device && wp != SIZE_MINIMIZED) {
                 g_pending_w = LOWORD(lp);
@@ -147,13 +151,18 @@ HWND find_host_game_window() {
 }
 
 void set_click_through(HWND hwnd, bool click_through) {
+    g_click_through.store(click_through, std::memory_order_relaxed);
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    // WS_EX_LAYERED is mandatory on Windows 10/11 for WS_EX_TRANSPARENT to actually pass mouse clicks through.
+    ex |= WS_EX_LAYERED;
     if (click_through) {
         ex |= (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
     } else {
         ex &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
     }
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
 void apply_burnout_theme() {
@@ -491,7 +500,7 @@ void run_loop() {
     RegisterClassExW(&wc);
 
     HWND hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
         kWindowClass,
         L"BurnoutDriftVI",
         WS_POPUP,
@@ -504,6 +513,7 @@ void run_loop() {
     }
     g_overlay_hwnd = hwnd;
 
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
     const MARGINS margins = {-1, -1, -1, -1};
     DwmExtendFrameIntoClientArea(hwnd, &margins);
 
@@ -533,8 +543,8 @@ void run_loop() {
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_device, g_ctx);
 
-    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    UpdateWindow(hwnd);
+    // Stay completely hidden until the game window is focused and content needs to be drawn.
+    ShowWindow(hwnd, SW_HIDE);
 
     bool menu_open = false;
     bool prev_rshift = false;
@@ -543,7 +553,8 @@ void run_loop() {
     ULONGLONG last_dirty_ms = 0;
     HWND last_game_hwnd = nullptr;
     RECT last_rect{};
-    bool was_visible_content = false;
+    bool window_shown = false;
+    bool menu_shown = false;
 
     DriftConfig cfg = get_active_config();
     MSG msg{};
@@ -563,7 +574,7 @@ void run_loop() {
         if (game_hwnd) last_game_hwnd = game_hwnd;
 
         const HWND fg = GetForegroundWindow();
-        const bool host_focused = (game_hwnd && fg == game_hwnd) || (fg == hwnd);
+        const bool host_focused = game_hwnd && !IsIconic(game_hwnd) && (fg == game_hwnd || fg == hwnd);
 
         // Edge-triggered Right Shift toggle (only while game or menu is focused!)
         const bool rshift_down = (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
@@ -581,20 +592,6 @@ void run_loop() {
         const bool prev_open = menu_open;
         if (want_toggle) {
             menu_open = !menu_open;
-        }
-
-        if (menu_open != prev_open) {
-            if (menu_open) {
-                set_click_through(hwnd, false);
-                ShowWindow(hwnd, SW_SHOW);
-                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-                SetForegroundWindow(hwnd);
-            } else {
-                set_click_through(hwnd, true);
-                if (last_game_hwnd && IsWindow(last_game_hwnd)) {
-                    SetForegroundWindow(last_game_hwnd);
-                }
-            }
         }
 
         // Track game window geometry cleanly (works in windowed & borderless fullscreen).
@@ -624,29 +621,65 @@ void run_loop() {
 
         const int phase = telemetry().drift_state.load(std::memory_order_relaxed);
         const bool show_pill = host_focused && cfg.enabled && cfg.show_drift_hud && (phase == 1 || phase == 3);
-        const bool has_content = menu_open || show_pill;
+        const bool show_menu = host_focused && menu_open;
+        const bool has_content = show_menu || show_pill;
 
-        // Avoid redundant GPU work when idle (0% FPS impact during normal driving!).
-        if (!has_content && !was_visible_content) {
+        // Completely hide the overlay window when unfocused or idle so it can never swallow clicks.
+        if (!has_content) {
+            if (menu_shown || !g_click_through.load(std::memory_order_relaxed)) {
+                set_click_through(hwnd, true);
+                menu_shown = false;
+            }
+            if (window_shown) {
+                ShowWindow(hwnd, SW_HIDE);
+                window_shown = false;
+            }
+            if (prev_open && !menu_open && fg == hwnd && last_game_hwnd && IsWindow(last_game_hwnd)) {
+                SetForegroundWindow(last_game_hwnd);
+            }
             Sleep(16);
             continue;
         }
-        was_visible_content = has_content;
+
+        if (show_menu != menu_shown) {
+            menu_shown = show_menu;
+            if (show_menu) {
+                set_click_through(hwnd, false);
+                ShowWindow(hwnd, SW_SHOW);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                SetForegroundWindow(hwnd);
+                window_shown = true;
+            } else {
+                set_click_through(hwnd, true);
+                if (prev_open && !menu_open && last_game_hwnd && IsWindow(last_game_hwnd)) {
+                    SetForegroundWindow(last_game_hwnd);
+                }
+            }
+        } else if (!window_shown) {
+            set_click_through(hwnd, !show_menu);
+            ShowWindow(hwnd, show_menu ? SW_SHOW : SW_SHOWNOACTIVATE);
+            window_shown = true;
+        }
 
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
-        io.MouseDrawCursor = menu_open;
+        io.MouseDrawCursor = show_menu;
 
         if (show_pill) {
             draw_drift_hud_pill(cfg, io.DisplaySize.x, io.DisplaySize.y);
         }
-        if (menu_open) {
+        if (show_menu) {
             const bool open_before = menu_open;
             draw_menu(cfg, dirty, menu_open);
             if (open_before && !menu_open) {
+                menu_shown = false;
                 set_click_through(hwnd, true);
+                if (!show_pill) {
+                    ShowWindow(hwnd, SW_HIDE);
+                    window_shown = false;
+                }
                 if (last_game_hwnd && IsWindow(last_game_hwnd)) {
                     SetForegroundWindow(last_game_hwnd);
                 }
